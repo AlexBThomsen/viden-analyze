@@ -1,0 +1,87 @@
+# viden_analyze.py: a repository report for licensing your code
+
+One Python file you run on your own computer. It looks at your git repositories and writes:
+
+- `report.md`: a readable summary
+- `report.json`: the same numbers, machine readable
+- `viden-sample.zip`: a few representative source files (optional)
+
+**Nothing is uploaded.** You read the files and email them to team@viden-labs.com yourself, if you are happy with them.
+
+## What it measures
+
+Per repository and in total:
+
+- commits, merge commits, first and last commit date, commits per year
+- pull requests (GitHub) and merge requests (GitLab): total, merged, open
+- lines of code by language
+- number of contributors, and the email domains they commit from (names only with `--names`)
+- possible secrets (API keys, passwords, private keys, committed `.env` files), shown as file and line, never the value
+
+It reuses standard open-source tools when you have them installed, and falls back to a built-in count when you do not:
+
+| Job | Uses if installed | Otherwise |
+|---|---|---|
+| Lines of code | [scc](https://github.com/boyter/scc), [cloc](https://github.com/AlDanial/cloc) or [tokei](https://github.com/XAMPPRocky/tokei) | non-blank lines per file type |
+| Secrets | [gitleaks](https://github.com/gitleaks/gitleaks) (scans the full history) | pattern check of current files, plus `.env` and key files ever committed |
+| Pull / merge requests | [gh](https://cli.github.com) / [glab](https://gitlab.com/gitlab-org/cli) when signed in, or `GITHUB_TOKEN` / `GITLAB_TOKEN` | public API (public repos only) |
+
+Installing scc and gitleaks is optional but gives better numbers. On a Mac: `brew install scc gitleaks gh glab`.
+
+## Run it
+
+You need Python 3.8 or newer and git. No packages to install.
+
+```sh
+git clone https://github.com/AlexBThomsen/viden-analyze && cd viden-analyze
+# or just the file: curl -O https://raw.githubusercontent.com/AlexBThomsen/viden-analyze/main/viden_analyze.py
+python3 viden_analyze.py ~/code/my-repo            # one repository
+python3 viden_analyze.py ~/code                    # every git repository found under ~/code
+```
+
+The report goes to `./viden-report-<date>/`.
+
+Clone everything from GitHub and GitLab first, then report on it:
+
+```sh
+python3 viden_analyze.py --github my-org --gitlab my-group --clone-dir ./clones
+python3 viden_analyze.py --gitlab my-group --gitlab-host gitlab.mycompany.com
+```
+
+Useful options:
+
+| Option | What it does |
+|---|---|
+| `--offline` | no network at all (no PR/MR counts, no cloning) |
+| `--no-sample` | no zip |
+| `--sample-files 5` | sample files per repository (default 8) |
+| `--exclude 'src/billing/*'` | never put matching files in the sample (repeatable) |
+| `--names` | list contributor names and emails (off by default, for privacy) |
+| `--out DIR` | output folder |
+
+Run `python3 viden_analyze.py --help` for the rest.
+
+## What it does and does not do
+
+- It only **reads** your repositories. It never commits, pushes or changes a file in them.
+- The only network requests are to the GitHub or GitLab API to count pull/merge requests, and `git clone` when you use `--github` / `--gitlab`. `--offline` turns all of that off. It sends no code and no report anywhere.
+- The sample zip leaves out: files with anything that looks like a secret, `.env`, key and certificate files, files with config, settings, secret, token, password or key in their name, vendored and generated code, and minified files. It also includes the README. Look through the zip before you send it, and use `--exclude` for anything you would rather keep back.
+- Secret findings show the rule, file, line and commit, never the value. Many are test data; the report marks findings in test and docs folders.
+- The code is one readable file. Read it, or ask an AI assistant to read it, before you run it.
+
+## Using it with Claude Code or another AI assistant
+
+Paste this into Claude Code, Cursor, Codex or a similar assistant, in the folder that holds your repositories:
+
+> Clone https://github.com/AlexBThomsen/viden-analyze and read viden_analyze.py first so you can tell me what it does. Then:
+> 1. Find my git repositories under this folder. If any are shallow clones, run `git fetch --unshallow` in them.
+> 2. If `scc` and `gitleaks` are not installed, offer to install them (Homebrew on Mac, or the release binaries).
+> 3. Check whether `gh auth status` and `glab auth status` work, so pull and merge requests can be counted for private repositories. If not, help me sign in.
+> 4. Run `python3 viden_analyze.py <folders>`.
+> 5. Show me the summary from report.md and the list of possible secrets, and help me check whether any are real.
+> 6. List the files in viden-sample.zip so I can decide whether to keep or exclude any of them, and re-run with `--exclude` if I ask.
+> Do not upload or send anything. I will email the report and zip myself.
+
+## Licence
+
+MIT (see LICENSE). More about licensing code: https://viden-labs.com/repo-report. Made by Viden Labs ApS, Denmark. Questions: team@viden-labs.com.
