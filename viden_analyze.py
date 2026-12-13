@@ -13,7 +13,9 @@ Nothing is uploaded. Read the files, then email them yourself if you are happy w
 What it measures, per repository and in total:
   - commits, merge commits, first and last commit date, commits per year
   - pull requests (GitHub) and merge requests (GitLab): total, merged, open
-  - lines of code by language (scc, cloc or tokei if installed, else a built-in count)
+  - hand-written lines of code by language (scc, cloc or tokei if installed, else a built-in count).
+    Third-party libraries, generated and minified files, bulk data and copies of the same file are
+    counted separately, so the total is not inflated by a committed node_modules or similar
   - number of contributors and their email domains (names only with --names)
   - possible secrets (gitleaks if installed, else a built-in check) as file and line, never the value
 
@@ -51,7 +53,7 @@ import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 CONTACT = "team@viden-labs.com"
 
 # --------------------------------------------------------------------------------------------
@@ -452,7 +454,8 @@ NOT_SAMPLE_LANGS = {"HTML", "CSS", "SCSS", "LESS", "XML", "JSON", "YAML", "TOML"
                     "Jupyter Notebook", "SQL", "Terraform"}
 # Prose, config and data formats: listed in the language table but not in the "code lines" total.
 NOT_CODE_LANGS = {"Markdown", "reStructuredText", "JSON", "YAML", "TOML", "XML", "Plain Text", "Text", "License",
-                  "CSV", "SVG", "gitignore", "INI", "Org", "AsciiDoc", "JSONL", "Jupyter Notebook"}
+                  "CSV", "SVG", "gitignore", "INI", "Org", "AsciiDoc", "JSONL", "Jupyter Notebook",
+                  "MDX", "Patch", "diff", "Rich Text Format", "Properties File", "Properties"}
 TESTISH = re.compile(r"(?i)(^|/)(tests?|spec|specs|__tests__|testdata|test_data|fixtures?|examples?|samples?|docs?|mocks?)(/|$)|_test\.|\.test\.|\.spec\.|(^|/)test_")
 SKIP_DIRS = {"node_modules", "vendor", "third_party", "third-party", "external", "dist", "build", "out", "target",
              "bin", "obj", ".git", "__pycache__", ".venv", "venv", "Pods", "generated", "gen", "coverage", ".next"}
@@ -493,54 +496,253 @@ def file_index(repo):
     return rows
 
 
+# Why a file is left out of the hand-written total.
+REASONS = {
+    "third-party": "Third-party code (node_modules, vendor, Pods, WordPress core and similar)",
+    "generated": "Generated, compiled or minified files",
+    "data": "Data stored in source files (large fixtures, mocks, lookup tables)",
+    "duplicate": "Copies of a file that was already counted",
+    "excluded": "Left out with --not-ours",
+}
+# Folders that hold other people's code, wherever they are in the repository.
+VENDOR_DIRS = {"node_modules", "bower_components", "jspm_packages", "web_modules", "vendor", "vendors", "third_party",
+               "third-party", "thirdparty", "3rdparty", "pods", "carthage", "godeps", "site-packages", "dist-packages",
+               ".venv", "venv", "virtualenv", ".yarn", ".pnpm", "wp-admin", "wp-includes", "tinymce", "ckeditor",
+               "fckeditor", "phpmyadmin"}
+GENERATED_DIRS = {"__generated__", "dist", ".next", ".nuxt", ".svelte-kit", "__pycache__", "htmlcov", "storybook-static",
+                  ".dart_tool", "deriveddata"}
+# Well-known libraries that people copy straight into a project.
+VENDOR_FILES = re.compile(
+    r"(?i)^(jquery([.-](ui|migrate|cookie|validate|easing|fancybox|mobile|form|history|masonry))*([.-]?\d[\w.]*)?(\.min|\.slim|\.custom)*\.(js|css)"
+    r"|gradlew(\.bat)?|mvnw(\.cmd)?)$")
+# These names are also used for people's own files, so they need a version, a .min or a library header to count as third-party.
+LIBRARY_NAMES = re.compile(
+    r"(?i)^((bootstrap|angular|angular-\w+|react|react-dom|vue|ember|backbone|underscore|lodash|moment|modernizr|require|d3|three|"
+    r"handlebars|mustache|knockout|raphael|prototype|scriptaculous|mootools|select2|swiper|slick|normalize|font-?awesome|"
+    r"html5shiv|respond|chart|highcharts|leaflet|socket\.io|swfobject|soundmanager2)"
+    r"(?P<version>[.-]v?\d[\w.]*)?(?P<suffix>([.-](min|bundle|full|all|core|custom|development|production|slim|responsive|theme|src|dev))*)\.(js|css))$")
+VENDOR_PATHS = re.compile(r"(^|/)(com/google/common|com/google/gson|org/apache/(commons|http)|com/squareup|okhttp3?|"
+                          r"android/support|[^/]+\.(framework|xcframework))/")
+GENERATED_FILES = re.compile(r"(?i)(\.min\.(js|css|mjs)|[.-]bundle\.(js|css)|\.chunk\.(js|css)|\.generated\.\w+|\.gen\.(go|ts|tsx|js|rs)|"
+                             r"\.pb\.(go|cc|h|swift)|_pb2(_grpc)?\.pyi?|_pb\.(js|d\.ts)|\.(g|freezed|gr|mocks)\.dart|"
+                             r"\.designer\.(cs|vb)|\.g\.(cs|i\.cs)|(^|/)R\.java|(^|/)BuildConfig\.java|(^|/)database\.types\.ts)$")
+GENERATED_MARK = re.compile(r"(?i)(@generated\b|\bauto-?\s?generated\b|\b(this|the) (file|code|class) (is|was|has been) (automatically )?generated\b|"
+                            r"\bgenerated (automatically )?by\b|\bcode generated .{0,80}do not (edit|modify))")
+COMMENT_START = re.compile(r"^\s*(//|/\*|\*|#|<!--|--|;|\"\"\"|''')")
+# A library banner such as "/*! Select2 4.0.3 | https://..." or "/** @license React v16.8".
+LIBRARY_BANNER = re.compile(r"(?is)\A\s*(/\*!.{0,400}?\bv?\d+\.\d+|/\*\*?.{0,300}?@license\b.{0,200}?\bv?\d+\.\d+)")
+# A line that is only a short literal, a bracket or `key: literal`. Longer strings are often written text, which counts as work.
+DATA_LINE = re.compile(r"""^\s*(([\w$.-]+|"[^"]*"|'[^']*')\s*(:|=>)\s*)?("([^"\\]|\\.){0,80}"|'([^'\\]|\\.){0,80}'|-?[\d.][\w.]*|"""
+                       r"""true|false|null|undefined|None|True|False|array\(|[\[{(])?\s*[\]\[{}(),;\s]*$""")
+NUMBERS_LINE = re.compile(r"^[\s\d.,eE+\-\[\](){}\"']+$")
+DATA_LANGS = {"JavaScript", "TypeScript", "Python", "PHP", "Ruby", "Java", "Kotlin", "Swift", "Go", "C#", "Dart"}
+
+
+def data_share(lines):
+    used = [l for l in lines if l.strip()]
+    return sum(1 for l in used if len(l) < 5000 and (DATA_LINE.match(l) or NUMBERS_LINE.match(l))) / len(used) if used else 0
+
+
+def wordpress_dirs(files):
+    """Folders of WordPress installs, stock themes and plugins from wordpress.org (they ship a readme.txt with a 'Stable tag')."""
+    roots, plugins = set(), set()
+    for f in files:
+        if f.endswith("wp-includes/version.php"):
+            roots.add(f[:-len("wp-includes/version.php")])
+        parts = f.split("/")
+        if len(parts) >= 3 and parts[-3] == "plugins" and parts[-1].lower() == "readme.txt":
+            plugins.add("/".join(parts[:-1]) + "/")
+    return roots, plugins
+
+
+def git_attributes(repo, files):
+    """{path: reason or 'ours'} from linguist-vendored / linguist-generated in .gitattributes, which win over the rules here."""
+    if not any(os.path.basename(f) == ".gitattributes" for f in files):
+        return {}
+    try:
+        p = subprocess.run(["git", "-C", str(repo), "check-attr", "-z", "--stdin", "linguist-vendored", "linguist-generated"],
+                           input="\0".join(files).encode("utf-8", "surrogateescape") + b"\0",
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    found = {}
+    fields = p.stdout.decode("utf-8", "replace").split("\0")
+    for path, attr, value in zip(fields[0::3], fields[1::3], fields[2::3]):
+        if value in ("set", "true"):
+            found[path] = "third-party" if attr == "linguist-vendored" else "generated"
+        elif value in ("unset", "false"):
+            found.setdefault(path, "ours")
+    return found
+
+
+def blob_ids(repo):
+    """{path: git blob id} for tracked files, to spot copies without reading them."""
+    ids = {}
+    for entry in git(repo, "ls-files", "-s", "-z").split("\0"):
+        meta, _, path = entry.partition("\t")
+        if path:
+            ids[path] = meta.split()[1]
+    return ids
+
+
+def classify(repo, rows, not_ours, seen_blobs):
+    """{path: reason} for tracked files that are not hand-written code of this repository.
+
+    seen_blobs is shared between repositories, so a file that was copied to several of them counts once.
+    """
+    files = tracked_files(repo)
+    attrs = git_attributes(repo, files)
+    wp_roots, wp_plugins = wordpress_dirs(files)
+    for d in list(wp_plugins):
+        readme = next((read_text(repo / (d + n)) for n in ("readme.txt", "README.txt", "Readme.txt") if (repo / (d + n)).is_file()), None)
+        if not readme or "stable tag" not in readme.lower():
+            wp_plugins.discard(d)
+    # A Python virtual environment can have any name, but always holds pyvenv.cfg.
+    venvs = tuple(f[:-len("pyvenv.cfg")] for f in files if f.endswith("/pyvenv.cfg"))
+    by_path = {r["path"]: r for r in rows}
+
+    def reason(rel):
+        if any(fnmatch.fnmatch(rel, g) or fnmatch.fnmatch(rel, g.rstrip("/") + "/*") for g in not_ours):
+            return "excluded"
+        if rel in attrs:
+            return None if attrs[rel] == "ours" else attrs[rel]
+        dirs, name = rel.lower().split("/")[:-1], os.path.basename(rel)
+        if any(d in VENDOR_DIRS for d in dirs) or VENDOR_FILES.match(name) or VENDOR_PATHS.search(rel) or (venvs and rel.startswith(venvs)):
+            return "third-party"
+        for root in wp_roots:
+            rest = rel[len(root):] if rel.startswith(root) else ""
+            if rest and "/" not in rest and (re.match(r"wp-(?!config)[\w-]+\.php$", rest) or rest == "xmlrpc.php"):
+                return "third-party"
+        if any(rel.startswith(d) for d in wp_plugins) or re.search(r"(^|/)themes/twenty[a-z]+(-[a-z]+)?/", rel):
+            return "third-party"
+        if any(d in GENERATED_DIRS for d in dirs) or GENERATED_FILES.search(rel):
+            return "generated"
+        r = by_path.get(rel)
+        if r is None:
+            lang = EXT_LANG.get(os.path.splitext(rel)[1].lower())
+            try:  # source files over the read limit are machine-made
+                return "generated" if lang and lang not in NOT_CODE_LANGS and (repo / rel).stat().st_size > 2_000_000 else None
+            except OSError:
+                return None
+        if r["lang"] in NOT_CODE_LANGS:
+            return None
+        text = read_text(repo / rel) or ""
+        lines = text.splitlines()
+        if r["lang"] in ("JavaScript", "CSS"):
+            m = LIBRARY_NAMES.match(name)
+            known = m and (m.group("version") or ".min" in m.group("suffix") or re.search(r"\bv?\d+\.\d+", text[:600]))
+            if known or LIBRARY_BANNER.match(text[:1500]):
+                return "third-party"
+            if len(text) > 5000 and len(text) / max(len(lines), 1) > 200:  # minified
+                return "generated"
+        if any(COMMENT_START.match(l) and GENERATED_MARK.search(l) for l in lines[:15]):
+            return "generated"
+        if r["lang"] in DATA_LANGS and len(lines) >= 1000 and data_share(lines) >= 0.85:
+            return "data"
+        return None
+
+    ids, out = blob_ids(repo), {}
+    for rel in files:
+        why = reason(rel)
+        blob = ids.get(rel)
+        if why is None and by_path.get(rel, {}).get("lines", 0) >= 10:  # very short files are often alike by chance
+            if blob in seen_blobs:
+                why = "duplicate"
+            else:
+                seen_blobs.add(blob)
+        if why:
+            out[rel] = why
+    return out
+
+
+# The counters below return {path: (language, code, comment, blank)} or None.
+
+
 def loc_builtin(rows):
-    langs = defaultdict(lambda: {"files": 0, "code": 0, "comment": None, "blank": 0})
-    for r in rows:
-        l = langs[r["lang"]]
-        l["files"] += 1
-        l["blank"] += r["blank"]
-        l["code"] += r["lines"] - r["blank"]
-    return dict(langs)
+    return {r["path"]: (r["lang"], r["lines"] - r["blank"], None, r["blank"]) for r in rows}
+
+
+def rel_path(p):
+    return os.path.normpath(p).replace(os.sep, "/")
 
 
 def loc_scc(repo):
-    code, out, err = run(["scc", "--format", "json", "--no-cocomo", "--no-complexity", str(repo)])
+    code, out, err = run(["scc", "--by-file", "--format", "json", "--no-cocomo", "--no-complexity", "."], cwd=str(repo))
     if code != 0:
         return None
-    return {x["Name"]: {"files": x["Count"], "code": x["Code"], "comment": x["Comment"], "blank": x["Blank"]}
-            for x in json.loads(out)}
+    return {rel_path(f["Location"]): (x["Name"], f["Code"], f["Comment"], f["Blank"])
+            for x in json.loads(out) for f in x["Files"]}
 
 
 def loc_cloc(repo):
-    code, out, err = run(["cloc", "--json", "--quiet", "--vcs=git", "."], cwd=str(repo))
+    # --skip-uniqueness: copies are handled in classify(), the same way for every counter.
+    code, out, err = run(["cloc", "--json", "--quiet", "--by-file", "--skip-uniqueness", "--vcs=git", "."], cwd=str(repo))
     if code != 0 or not out.strip():
         return None
-    data = json.loads(out)
-    return {k: {"files": v["nFiles"], "code": v["code"], "comment": v["comment"], "blank": v["blank"]}
-            for k, v in data.items() if k not in ("header", "SUM")}
+    return {rel_path(p): (v["language"], v["code"], v["comment"], v["blank"])
+            for p, v in json.loads(out).items() if p not in ("header", "SUM")}
 
 
 def loc_tokei(repo):
-    code, out, err = run(["tokei", "--output", "json", str(repo)])
+    code, out, err = run(["tokei", "--files", "--output", "json", "."], cwd=str(repo))
     if code != 0:
         return None
-    data = json.loads(out)
-    return {k: {"files": len(v.get("reports", [])), "code": v["code"], "comment": v["comments"], "blank": v["blanks"]}
-            for k, v in data.items() if k != "Total" and v.get("code")}
+    return {rel_path(f["name"]): (k, f["stats"]["code"], f["stats"]["comments"], f["stats"]["blanks"])
+            for k, v in json.loads(out).items() if k != "Total" for f in v.get("reports", [])}
 
 
 def lines_of_code(repo, rows, prefer):
     order = [prefer] if prefer else ["scc", "cloc", "tokei"]
     funcs = {"scc": loc_scc, "cloc": loc_cloc, "tokei": loc_tokei}
+    tracked = set(tracked_files(repo))
     for tool in order:
         if tool in funcs and have(tool):
             try:
                 res = funcs[tool](repo)
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, TypeError):
                 res = None
-            if res is not None:
+            # Only files that are in git: a local node_modules or build folder is not part of the repository.
+            res = {p: v for p, v in (res or {}).items() if p in tracked}
+            if res or not rows:
                 return tool, res
     return "built-in (non-blank lines; comments not separated)", loc_builtin(rows)
+
+
+def summarize_loc(per_file, reasons):
+    """Languages of the hand-written files, and what was left out: by reason and by folder."""
+    langs, left_out, folders = {}, {}, Counter()
+    for path, (lang, code, comment, blank) in per_file.items():
+        why = reasons.get(path)
+        if why:
+            if lang not in NOT_CODE_LANGS:
+                e = left_out.setdefault(why, {"files": 0, "code": 0})
+                e["files"] += 1
+                e["code"] += code
+                folders[(why, shown_folder(path))] += code
+            continue
+        l = langs.setdefault(lang, {"files": 0, "code": 0, "comment": 0, "blank": 0})
+        l["files"] += 1
+        l["code"] += code
+        l["blank"] += blank
+        l["comment"] = None if comment is None or l["comment"] is None else l["comment"] + comment
+    top = [{"folder": f, "reason": why, "code": n} for (why, f), n in folders.most_common(8) if n]
+    return langs, dict(sorted(left_out.items(), key=lambda kv: -kv[1]["code"])), top
+
+
+def shown_folder(path):
+    """The vendored or generated folder a file is in, else its first two folders."""
+    parts = path.split("/")
+    for i, d in enumerate(parts[:-1]):
+        if d.lower() in VENDOR_DIRS or d.lower() in GENERATED_DIRS:
+            return "/".join(parts[:i + 1])
+    return "/".join(parts[:-1][:2]) or "(top folder)"
+
+
+def remote_key(repo):
+    """The same for git@host:a/b.git and https://host/a/b, or None."""
+    url = git(repo, "remote", "get-url", "origin").strip().lower()
+    m = re.match(r"^(?:[a-z+]+://)?(?:[^@/]+@)?([^:/]+)(?::\d+)?[:/]+(.+?)(?:\.git)?/?$", url) if url else None
+    return "%s/%s" % m.groups() if m else None
 
 
 # --------------------------------------------------------------------------------------------
@@ -669,14 +871,14 @@ def secrets(repo, use_gitleaks):
 # --------------------------------------------------------------------------------------------
 
 
-def pick_sample(repo, rows, flagged, n, excludes):
+def pick_sample(repo, rows, flagged, n, excludes, left_out=()):
     """A few mid-sized source files from the main languages, spread over folders. Skips anything sensitive."""
     def ok(r):
         p = r["path"]
         parts = p.split("/")
         low = p.lower()
         return (
-            r["lang"] not in NOT_SAMPLE_LANGS
+            r["lang"] not in NOT_SAMPLE_LANGS and p not in left_out
             and 40 <= r["lines"] <= 600 and r["bytes"] <= 60_000 and r["max_line"] <= 400
             and not any(d in SKIP_DIRS for d in parts[:-1])
             and ".min." not in low and "generated" not in low and "fixture" not in low
@@ -694,7 +896,8 @@ def pick_sample(repo, rows, flagged, n, excludes):
         by_lang[r["lang"]].append(r)
     weight = Counter()
     for r in rows:
-        weight[r["lang"]] += r["lines"]
+        if r["path"] not in left_out:
+            weight[r["lang"]] += r["lines"]
     langs = sorted(by_lang, key=lambda l: -weight[l])[:4]
     # Slots per language in proportion to its share of the code, at least one each.
     share = sum(weight[l] for l in langs) or 1
@@ -756,7 +959,8 @@ def write_markdown(report, path):
     L.append("| | |")
     L.append("|---|---|")
     L.append("| Repositories | %s |" % fmt(t["repositories"]))
-    L.append("| Lines of code | %s |" % fmt(t["code_lines"]))
+    L.append("| Lines of code, hand-written | **%s** |" % fmt(t["code_lines"]))
+    L.append("| Lines of code, everything in git | %s |" % fmt(t["code_lines_all"]))
     L.append("| Commits (all branches) | %s |" % fmt(t["commits_all_branches"]))
     L.append("| Merge commits (all branches) | %s |" % fmt(t["merge_commits_all_branches"]))
     L.append("| Pull/merge requests: total | %s |" % fmt(t["review_requests_total"]))
@@ -768,7 +972,22 @@ def write_markdown(report, path):
     if t["review_requests_unavailable"]:
         L.append("Pull/merge request totals leave out %d repositories that could not be counted (see below)." % t["review_requests_unavailable"])
         L.append("")
-    L.append("## Lines of code by language")
+    if report["skipped_duplicate_repositories"]:
+        L.append("Counted once, because two folders are clones of the same remote: %s." % ", ".join(
+            "%s (same as %s)" % (d["path"], d["same_as"]) for d in report["skipped_duplicate_repositories"]))
+        L.append("")
+    if t["code_lines_left_out"]:
+        L.append("## Left out of the hand-written total")
+        L.append("")
+        L.append("| Reason | Files | Code lines |")
+        L.append("|---|---:|---:|")
+        for why, v in t["code_lines_left_out"].items():
+            L.append("| %s | %s | %s |" % (REASONS[why], fmt(v["files"]), fmt(v["code"])))
+        L.append("")
+        L.append("The largest folders are listed per repository below. These are rules of thumb. If one is wrong, set "
+                 "`linguist-vendored` or `linguist-generated` in .gitattributes, or use `--not-ours`.")
+        L.append("")
+    L.append("## Hand-written code by language")
     L.append("")
     L.append("| Language | Files | Code | Comments | Blank |")
     L.append("|---|---:|---:|---:|---:|")
@@ -777,13 +996,13 @@ def write_markdown(report, path):
     L.append("")
     L.append("## Repositories")
     L.append("")
-    L.append("| Repository | Code lines | Commits | Merges | PRs/MRs (merged) | Contributors | First | Last |")
-    L.append("|---|---:|---:|---:|---:|---:|---|---|")
+    L.append("| Repository | Hand-written lines | All lines | Commits | Merges | PRs/MRs (merged) | Contributors | First | Last |")
+    L.append("|---|---:|---:|---:|---:|---:|---:|---|---|")
     for r in report["repositories"]:
         g, rr = r["git"], r.get("pull_or_merge_requests") or {}
         prs = "%s (%s)" % (fmt(rr.get("total")), fmt(rr.get("merged"))) if "total" in rr else "n/a"
-        L.append("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
-            r["name"], fmt(r["code_lines"]), fmt(g["commits_all_branches"]), fmt(g["merge_commits_all_branches"]), prs,
+        L.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            r["name"], fmt(r["code_lines"]), fmt(r["code_lines_all"]), fmt(g["commits_all_branches"]), fmt(g["merge_commits_all_branches"]), prs,
             fmt(g["contributors"]), g["first_commit"] or "-", g["last_commit"] or "-"))
     L.append("")
     for r in report["repositories"]:
@@ -806,6 +1025,9 @@ def write_markdown(report, path):
         if g["shallow_clone"]:
             L.append("- **Shallow clone:** commit counts are incomplete. Run `git fetch --unshallow` and run the tool again.")
         L.append("- Lines of code counted with: %s" % r["loc_tool"])
+        if r["left_out_folders"]:
+            L.append("- Largest folders left out: %s" % ", ".join(
+                "%s (%s, %s)" % (f["folder"], fmt(f["code"]), f["reason"]) for f in r["left_out_folders"]))
         L.append("")
     L.append("## Possible secrets")
     L.append("")
@@ -839,7 +1061,9 @@ def write_markdown(report, path):
         L.append("- %s: %s" % (k, v))
     L.append("- Commits count every commit reachable from any local or remote-tracking branch or tag, so fetch first.")
     L.append("- Merge commits undercount merged work where pull requests are squashed or rebased; the merged PR/MR count from GitHub/GitLab is the better number.")
-    L.append("- Lines of code count source files only; Markdown, JSON, YAML, TOML and similar formats are in the language table but not in the total.")
+    L.append("- Hand-written lines leave out third-party libraries, generated and minified files, large data files and repeated copies of a file. "
+             "They are found by folder name, file name, file header and content, so treat the total as a close estimate.")
+    L.append("- Lines of code count source files that are in git only; Markdown, JSON, YAML, TOML and similar formats are in the language table but not in the total.")
     L.append("- Contributors are unique author emails (after .mailmap). One person with two emails counts twice.")
     L.append("")
     path.write_text("\n".join(L), encoding="utf-8")
@@ -858,6 +1082,8 @@ def main():
     ap.add_argument("--no-sample", action="store_true", help="do not make the sample zip")
     ap.add_argument("--sample-files", type=int, default=8, help="sample files per repository (default 8)")
     ap.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="never put matching files in the sample, e.g. 'src/billing/*' (repeatable)")
+    ap.add_argument("--not-ours", action="append", default=[], metavar="GLOB",
+                    help="files or folders that are not your own code, left out of the hand-written total, e.g. 'lib/*' (repeatable)")
     ap.add_argument("--names", action="store_true", help="list contributor names and emails in the report (off by default)")
     ap.add_argument("--loc-tool", choices=["scc", "cloc", "tokei", "builtin"], help="force one line counter")
     ap.add_argument("--no-gitleaks", action="store_true", help="use the built-in secret check even if gitleaks is installed")
@@ -885,10 +1111,18 @@ def main():
         repos += discover(a.paths)
     elif not repos:
         repos = discover(["."])
-    seen = []
+    seen, remotes, skipped = [], {}, []
     for r in repos:
-        if r not in seen:
-            seen.append(r)
+        if r in seen:
+            continue
+        key = remote_key(r)
+        if key in remotes:  # two clones of one repository
+            log("  skipped %s: same remote as %s" % (r, remotes[key]))
+            skipped.append({"path": str(r), "same_as": str(remotes[key])})
+            continue
+        if key:
+            remotes[key] = r
+        seen.append(r)
     repos = seen
     if not repos:
         zips = [z for p in (a.paths or ["."]) for z in Path(p).expanduser().glob("**/*.zip")][:20]
@@ -902,7 +1136,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     gitlab_hosts = set(h.lower() for h in a.gitlab_host)
     loc_pref = None if a.loc_tool in (None, "builtin") else a.loc_tool
-    names_used = Counter()
+    names_used, seen_blobs = Counter(), set()
 
     results, all_authors, lang_totals, sample_rows = [], set(), {}, []
     for i, repo in enumerate(repos, 1):
@@ -917,9 +1151,11 @@ def main():
         log("  lines of code")
         rows = file_index(repo)
         if a.loc_tool == "builtin":
-            loc_tool, langs = "built-in (non-blank lines; comments not separated)", loc_builtin(rows)
+            loc_tool, per_file = "built-in (non-blank lines; comments not separated)", loc_builtin(rows)
         else:
-            loc_tool, langs = lines_of_code(repo, rows, loc_pref)
+            loc_tool, per_file = lines_of_code(repo, rows, loc_pref)
+        reasons = classify(repo, rows, a.not_ours, seen_blobs)
+        langs, left_out, left_out_folders = summarize_loc(per_file, reasons)
         langs = dict(sorted(langs.items(), key=lambda kv: -kv[1]["code"]))
         for lang, v in langs.items():
             tot = lang_totals.setdefault(lang, {"files": 0, "code": 0, "comment": 0, "blank": 0})
@@ -934,13 +1170,16 @@ def main():
         sample = []
         if not a.no_sample:
             flagged = set(f["file"] for f in findings)
-            sample = pick_sample(repo, rows, flagged, a.sample_files, a.exclude)
+            sample = pick_sample(repo, rows, flagged, a.sample_files, a.exclude, reasons)
             sample_rows += [(name, repo, s) for s in sample]
         results.append({
             "name": name,
             "path": str(repo),
             "remote": git(repo, "remote", "get-url", "origin").strip() or None,
             "code_lines": sum(v["code"] for k, v in langs.items() if k not in NOT_CODE_LANGS),
+            "code_lines_all": sum(v[1] for v in per_file.values() if v[0] not in NOT_CODE_LANGS),
+            "code_lines_left_out": left_out,
+            "left_out_folders": left_out_folders,
             "loc_tool": loc_tool,
             "languages": langs,
             "git": g,
@@ -954,6 +1193,12 @@ def main():
     counted = [r["pull_or_merge_requests"] for r in results if r["pull_or_merge_requests"] and "total" in r["pull_or_merge_requests"]]
     firsts = [r["git"]["first_commit"] for r in results if r["git"]["first_commit"]]
     lasts = [r["git"]["last_commit"] for r in results if r["git"]["last_commit"]]
+    left_out_total = {}
+    for r in results:
+        for why, v in r["code_lines_left_out"].items():
+            e = left_out_total.setdefault(why, {"files": 0, "code": 0})
+            e["files"] += v["files"]
+            e["code"] += v["code"]
     report = {
         "tool": "viden_analyze.py",
         "tool_version": VERSION,
@@ -961,6 +1206,8 @@ def main():
         "totals": {
             "repositories": len(results),
             "code_lines": sum(r["code_lines"] for r in results),
+            "code_lines_all": sum(r["code_lines_all"] for r in results),
+            "code_lines_left_out": dict(sorted(left_out_total.items(), key=lambda kv: -kv[1]["code"])),
             "commits_all_branches": total("commits_all_branches"),
             "merge_commits_all_branches": total("merge_commits_all_branches"),
             "review_requests_total": sum(c.get("total") or 0 for c in counted) if counted else None,
@@ -974,6 +1221,7 @@ def main():
         },
         "languages": dict(sorted(lang_totals.items(), key=lambda kv: -kv[1]["code"])),
         "repositories": results,
+        "skipped_duplicate_repositories": skipped,
         "tools": {
             "git": tool_version("git"),
             "lines of code": ", ".join(sorted(set(r["loc_tool"] for r in results))),
@@ -998,8 +1246,9 @@ def main():
 
     t = report["totals"]
     log("")
-    log("Done. %d repositories, %s lines of code, %s commits, %s contributors, %s to %s." % (
-        t["repositories"], fmt(t["code_lines"]), fmt(t["commits_all_branches"]), fmt(t["contributors"]),
+    log("Done. %d repositories, %s hand-written lines of code (%s including libraries, generated files and copies), "
+        "%s commits, %s contributors, %s to %s." % (
+        t["repositories"], fmt(t["code_lines"]), fmt(t["code_lines_all"]), fmt(t["commits_all_branches"]), fmt(t["contributors"]),
         t["first_commit"] or "-", t["last_commit"] or "-"))
     if t["review_requests_total"] is not None:
         log("Pull/merge requests: %s total, %s merged." % (fmt(t["review_requests_total"]), fmt(t["review_requests_merged"])))

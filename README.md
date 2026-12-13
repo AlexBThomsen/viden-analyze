@@ -14,7 +14,7 @@ Per repository and in total:
 
 - commits, merge commits, first and last commit date, commits per year
 - pull requests (GitHub) and merge requests (GitLab): total, merged, open
-- lines of code by language
+- hand-written lines of code by language, with libraries, generated files and copies counted separately
 - number of contributors, and the email domains they commit from (names only with `--names`)
 - possible secrets (API keys, passwords, private keys, committed `.env` files), shown as file and line, never the value
 
@@ -27,6 +27,23 @@ It reuses standard open-source tools when you have them installed, and falls bac
 | Pull / merge requests | [gh](https://cli.github.com) / [glab](https://gitlab.com/gitlab-org/cli) when signed in, or `GITHUB_TOKEN` / `GITLAB_TOKEN` | public API (public repos only) |
 
 Installing scc and gitleaks is optional but gives better numbers. On a Mac: `brew install scc gitleaks gh glab`.
+
+## What counts as hand-written
+
+The report gives two totals: **hand-written** lines, and **everything in git**. The difference is listed by reason, with the largest folders per repository, so you can check it.
+
+| Left out of the hand-written total | How it is found |
+|---|---|
+| Third-party code | folders such as `node_modules`, `vendor`, `Pods`, `Carthage`, `venv`; WordPress core, stock themes and wordpress.org plugins; copied-in libraries such as `jquery-1.11.3.js` |
+| Generated and minified files | `dist`, `*.min.js`, `*.pb.go`, "do not edit" headers, very long lines |
+| Data in source files | 1,000 lines or more, at least 85% plain values |
+| Copies | a file with exactly the same content as one already counted, also across repositories |
+
+Only files that are in git are counted, and two clones of the same remote count once. Markdown, JSON, XML and similar formats are in the language table but not in either total.
+
+These are rules of thumb, so treat the total as a close estimate. They can miss a library that was copied into a folder with an ordinary name. To correct a result, use `--not-ours 'lib/*'`, or set `linguist-vendored` / `linguist-generated` (or `-linguist-vendored` for your own code) in `.gitattributes`.
+
+Version 1.0.0 counted every file, so its totals can be far too high for repositories with committed libraries.
 
 ## Run it
 
@@ -56,6 +73,7 @@ Useful options:
 | `--no-sample` | no zip |
 | `--sample-files 5` | sample files per repository (default 8) |
 | `--exclude 'src/billing/*'` | never put matching files in the sample (repeatable) |
+| `--not-ours 'lib/*'` | leave files or folders that are not your own code out of the hand-written total (repeatable) |
 | `--names` | list contributor names and emails (off by default, for privacy) |
 | `--out DIR` | output folder |
 
