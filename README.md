@@ -4,9 +4,10 @@ One Python file you run on your own computer. It looks at your git repositories 
 
 - `report.md`: a readable summary
 - `report.json`: the same numbers, machine readable
-- `viden-sample.zip`: a few representative source files (optional)
+- `viden-sample.zip`: a few representative source files (optional), with developer names and email addresses replaced
 
 **Nothing is uploaded.** You read the files and email them to team@viden-labs.com yourself, if you are happy with them.
+On viden-labs.com you can instead attach `report.json` to a codebase in your inventory and upload `viden-sample.zip` as its sample: a codebase needs both before buyers see it.
 
 ## What it measures
 
@@ -86,6 +87,12 @@ Run `python3 viden_analyze.py --help` for the rest.
 - The sample zip leaves out: files with anything that looks like a secret, `.env`, key and certificate files, files with config, settings, secret, token, password or key in their name, vendored and generated code, and minified files. It also includes the README. Look through the zip before you send it, and use `--exclude` for anything you would rather keep back.
 - Secret findings show the rule, file, line and commit, never the value. Many are test data; the report marks findings in test and docs folders.
 - The code is one readable file. Read it, or ask an AI assistant to read it, before you run it.
+
+## Fingerprints (since 1.2.0)
+
+`report.json` identifies each repository's git history by a SHA-256 over all its commit ids (no code, no names), plus the newest and first commit ids. A `fingerprint` over every repository's key numbers, the totals and the sample zip's hash ties the report together. Editing numbers in `report.json` by hand breaks it, so upload the file as the tool wrote it. When the code is delivered to a buyer, the tool is run on it again and must give the same history hashes.
+
+The sample zip replaces the names and email addresses of everyone in the git history with "Developer 1", `developer1@example.invalid` and so on, and any other email address with `person@example.invalid`. Company names in copyright lines are not changed.
 
 ## Using it with Claude Code or another AI assistant
 
