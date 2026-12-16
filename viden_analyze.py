@@ -6,7 +6,8 @@ Run it on your own computer against your local git clones. It writes three files
 
   report.md          a readable summary
   report.json        the same numbers, machine readable
-  viden-sample.zip   a few representative source files (optional)
+  viden-sample.zip   a few representative source files (optional), with developer names
+                     and email addresses replaced by "Developer 1", developer1@example.invalid ...
 
 Nothing is uploaded. Read the files, then email them yourself if you are happy with them.
 
@@ -38,6 +39,7 @@ MIT licence. Viden Labs ApS, Denmark.
 import argparse
 import datetime as dt
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -53,7 +55,7 @@ import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 CONTACT = "team@viden-labs.com"
 
 # --------------------------------------------------------------------------------------------
@@ -317,7 +319,71 @@ def git_stats(repo, include_names):
     if include_names:
         s["contributor_list"] = [{"name": names[k], "email": k, "commits": n} for k, n in authors.most_common()]
     s["_author_keys"] = sorted(authors)  # for de-duplicating across repos; not written to the report
+    s["_identities"] = sorted(set((k, names[k]) for k in authors))  # for pseudonymising the sample; not written
     return s
+
+
+def history_fingerprint(repo):
+    """Identifies the git history without revealing it: a hash over every commit id, plus the newest and
+    first commits. Running the tool again on the delivered repository must give the same values."""
+    shas = sorted(set(git(repo, "rev-list", "--all").split()))
+    roots = sorted(set(git(repo, "rev-list", "--max-parents=0", "--all").split()))
+    return {
+        "commit_set_sha256": hashlib.sha256("\n".join(shas).encode()).hexdigest(),
+        "head": git(repo, "rev-parse", "HEAD").strip() or None,
+        "root_commits": roots[:5],
+    }
+
+
+def _s(v):
+    return "" if v is None else str(v)
+
+
+def report_fingerprint(report):
+    """SHA-256 over each repository's key numbers and history hash, the totals and the sample zip's hash.
+    Editing any of them by hand breaks it. Same text as fingerprintText() in src/lib/report-verify.ts."""
+    lines = ["|".join([_s(r["name"]), _s(r["fingerprint"]["commit_set_sha256"]), _s(r["git"]["commits_all_branches"]),
+                       _s(r["code_lines"]), _s(r["git"]["contributors"])]) for r in report["repositories"]]
+    t = report["totals"]
+    lines.append("|".join(["totals", _s(t["repositories"]), _s(t["code_lines"]), _s(t["commits_all_branches"]),
+                           _s(t["contributors"]), _s((report.get("sample") or {}).get("sha256"))]))
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+EMAIL_RE = re.compile(r"(?<![\w.%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![\w-])")
+# "icon@2x.png" and similar are file names, not addresses; example and test domains are left alone.
+NOT_EMAIL = re.compile(r"(?i)\.(png|jpe?g|gif|svg|webp|ico|js|mjs|ts|tsx|jsx|css|scss|json|html?)$|@(example|test|localhost)\b|\.(invalid|test|example|localhost)$")
+# Git author names that are not people, or too common to replace safely.
+NOT_PEOPLE = {"admin", "root", "ubuntu", "github", "gitlab", "unknown", "system", "deploy", "build", "server", "runner",
+              "jenkins", "dependabot", "renovate", "user", "developer", "test", "tests", "travis", "circleci", "bot"}
+
+
+def pseudonymiser(identities):
+    """Replaces the developers' emails and names (from the git history) with Developer 1, 2..., and any other
+    email address with person@example.invalid. Company names in copyright lines are not touched."""
+    emails, names = {}, {}
+    for i, (email, name) in enumerate(identities, 1):
+        if email and "@" in email:
+            emails[email.lower()] = "developer%d@example.invalid" % i
+        clean = (name or "").strip()
+        low = clean.lower()
+        if len(clean) >= 4 and low not in NOT_PEOPLE and "[bot]" not in low and (" " in clean or len(clean) >= 5):
+            names.setdefault(low, "Developer %d" % i)
+    name_re = re.compile(r"(?<!\w)(%s)(?!\w)" % "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)),
+                         re.IGNORECASE) if names else None
+
+    def email_sub(m):
+        e = m.group(0)
+        if NOT_EMAIL.search(e):
+            return e
+        return emails.get(e.lower(), "person@example.invalid")
+
+    def apply(text):
+        text = EMAIL_RE.sub(email_sub, text)
+        if name_re:
+            text = name_re.sub(lambda m: names[m.group(0).lower()], text)
+        return text
+    return apply
 
 
 def domain(email):
@@ -1050,11 +1116,20 @@ def write_markdown(report, path):
         L.append("## Sample files (%s)" % s["zip"])
         L.append("")
         L.append("Files with possible secrets, .env and key files, config and settings files, vendored and generated code are left out. "
-                 "Please look through the zip before sending it.")
+                 "Developer names and email addresses from the git history are replaced (Developer 1, developer1@example.invalid); "
+                 "company names in copyright lines are not. Please look through the zip before sending it.")
         L.append("")
         for f in s["files"]:
             L.append("- %s (%s, %s lines)" % (f["path"], f["lang"], fmt(f["lines"])))
         L.append("")
+    L.append("## Fingerprint")
+    L.append("")
+    L.append("Report fingerprint: `%s`" % report["fingerprint"])
+    L.append("")
+    L.append("Each repository's git history is identified by a hash over all its commit ids (no code or names). "
+             "When the code is delivered, the tool is run on it again and must give the same values. "
+             "Editing numbers in report.json by hand breaks the fingerprint, so upload the file as the tool wrote it.")
+    L.append("")
     L.append("## How this was measured")
     L.append("")
     for k, v in report["tools"].items():
@@ -1138,7 +1213,7 @@ def main():
     loc_pref = None if a.loc_tool in (None, "builtin") else a.loc_tool
     names_used, seen_blobs = Counter(), set()
 
-    results, all_authors, lang_totals, sample_rows = [], set(), {}, []
+    results, all_authors, lang_totals, sample_rows, identities = [], set(), {}, [], set()
     for i, repo in enumerate(repos, 1):
         name = repo.name
         names_used[name] += 1
@@ -1148,6 +1223,7 @@ def main():
         log("  git history")
         g = git_stats(repo, a.names)
         all_authors.update(g.pop("_author_keys"))
+        identities.update(g.pop("_identities"))
         log("  lines of code")
         rows = file_index(repo)
         if a.loc_tool == "builtin":
@@ -1183,6 +1259,7 @@ def main():
             "loc_tool": loc_tool,
             "languages": langs,
             "git": g,
+            "fingerprint": history_fingerprint(repo),
             "pull_or_merge_requests": rr,
             "secrets": {"tool": sec_tool, "count": len(findings), "findings": findings},
         })
@@ -1232,14 +1309,26 @@ def main():
 
     if sample_rows:
         zpath = out / "viden-sample.zip"
+        pseudo = pseudonymiser(sorted(identities))
+        # Fixed timestamps, so the same files always give the same zip and the same hash.
+        stamp = (2020, 1, 1, 0, 0, 0)
+        written = []
         with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
-            manifest = ["Sample files picked by viden_analyze.py %s. Review before sending." % VERSION, ""]
+            manifest = ["Sample files picked by viden_analyze.py %s. Developer names and email addresses are replaced "
+                        "with Developer 1, developer1@example.invalid and so on. Review before sending." % VERSION, ""]
             for name, repo, s in sample_rows:
-                z.write(repo / s["path"], "%s/%s" % (name, s["path"]))
+                text = read_text(repo / s["path"])
+                if text is None:
+                    continue
+                z.writestr(zipfile.ZipInfo("%s/%s" % (name, s["path"]), stamp), pseudo(text), zipfile.ZIP_DEFLATED)
                 manifest.append("%s/%s  (%s, %d lines)" % (name, s["path"], s["lang"], s["lines"]))
-            z.writestr("MANIFEST.txt", "\n".join(manifest) + "\n")
-        report["sample"] = {"zip": zpath.name, "files": [{"path": "%s/%s" % (n, s["path"]), "lang": s["lang"], "lines": s["lines"]}
-                                                          for n, _, s in sample_rows]}
+                written.append((name, s))
+            z.writestr(zipfile.ZipInfo("MANIFEST.txt", stamp), "\n".join(manifest) + "\n", zipfile.ZIP_DEFLATED)
+        report["sample"] = {"zip": zpath.name, "pseudonymised": True,
+                            "sha256": hashlib.sha256(zpath.read_bytes()).hexdigest(),
+                            "files": [{"path": "%s/%s" % (n, s["path"]), "lang": s["lang"], "lines": s["lines"]} for n, s in written]}
+
+    report["fingerprint"] = report_fingerprint(report)
 
     (out / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     write_markdown(report, out / "report.md")
