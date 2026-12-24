@@ -27,6 +27,8 @@ It reuses standard open-source tools when you have them installed, and falls bac
 | Secrets | [gitleaks](https://github.com/gitleaks/gitleaks) (scans the full history) | pattern check of current files, plus `.env` and key files ever committed |
 | Pull / merge requests | [gh](https://cli.github.com) / [glab](https://gitlab.com/gitlab-org/cli) when signed in, or `GITHUB_TOKEN` / `GITLAB_TOKEN` | public API (public repos only) |
 
+If scc, cloc or tokei doesn't know a language in the repository, such as AL (Microsoft Dynamics 365 Business Central) in scc, that language gets the built-in count and the report says so.
+
 Installing scc and gitleaks is optional but gives better numbers. On a Mac: `brew install scc gitleaks gh glab`.
 
 ## What counts as hand-written

@@ -55,7 +55,7 @@ import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 CONTACT = "team@viden-labs.com"
 
 # --------------------------------------------------------------------------------------------
@@ -509,6 +509,7 @@ EXT_LANG = {
     ".erl": "Erlang", ".hs": "Haskell", ".ml": "OCaml", ".mli": "OCaml", ".clj": "Clojure", ".groovy": "Groovy",
     ".sh": "Shell", ".bash": "Shell", ".zsh": "Shell", ".ps1": "PowerShell", ".sql": "SQL", ".vue": "Vue",
     ".svelte": "Svelte", ".mbt": "MoonBit", ".zig": "Zig", ".nim": "Nim", ".sol": "Solidity", ".abap": "ABAP",
+    ".al": "AL",  # Microsoft Dynamics 365 Business Central
     ".cob": "COBOL", ".cbl": "COBOL", ".f90": "Fortran", ".f": "Fortran", ".pas": "Pascal", ".ada": "Ada",
     ".adb": "Ada", ".v": "Verilog", ".sv": "SystemVerilog", ".vhd": "VHDL", ".vhdl": "VHDL", ".tf": "Terraform",
     ".proto": "Protocol Buffers", ".graphql": "GraphQL", ".html": "HTML", ".css": "CSS", ".scss": "SCSS",
@@ -757,6 +758,16 @@ def loc_tokei(repo):
             for k, v in json.loads(out).items() if k != "Total" for f in v.get("reports", [])}
 
 
+def add_missing_languages(tool, per_file, rows):
+    """Adds the built-in count for languages the counter doesn't know (scc has no AL), which it leaves out without a word."""
+    known = {r["lang"] for r in rows if r["path"] in per_file}
+    extra = [r for r in rows if r["lang"] not in known and r["lang"] not in NOT_CODE_LANGS and r["lines"] > r["blank"]]
+    if not extra:
+        return tool, per_file
+    names = ", ".join(sorted({r["lang"] for r in extra}))
+    return "%s (%s: built-in, non-blank lines)" % (tool, names), dict(per_file, **loc_builtin(extra))
+
+
 def lines_of_code(repo, rows, prefer):
     order = [prefer] if prefer else ["scc", "cloc", "tokei"]
     funcs = {"scc": loc_scc, "cloc": loc_cloc, "tokei": loc_tokei}
@@ -770,7 +781,7 @@ def lines_of_code(repo, rows, prefer):
             # Only files that are in git: a local node_modules or build folder is not part of the repository.
             res = {p: v for p, v in (res or {}).items() if p in tracked}
             if res or not rows:
-                return tool, res
+                return add_missing_languages(tool, res, rows)
     return "built-in (non-blank lines; comments not separated)", loc_builtin(rows)
 
 
